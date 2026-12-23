@@ -589,21 +589,28 @@ const FICHIER = 'capacite-transport-progression.json';
 let sync = '', occupe = false, encore = false;
 async function gh(ch, o = {}) {
   const r = await appel('https://api.github.com' + ch, {...o, headers: {accept: 'application/vnd.github+json', authorization: 'Bearer ' + R.jeton}});
-  if (!r.ok) throw echec(r.status === 401 || r.status === 403 ? 'jeton' : r.status === 404 ? 'absent' : 'reseau'); return r.json();
+  if (!r.ok) throw echec(r.status === 403 && r.headers.get('x-ratelimit-remaining') === '0' ? 'reseau' : r.status === 401 || r.status === 403 || r.status === 404 && o.method ? 'jeton' : r.status === 404 ? 'absent' : 'reseau'); return r.json();
+}
+// La plus ancienne sauvegarde gagne, pour que tous les appareils choisissent la même.
+async function chercherGist() {
+  let vu = [];
+  for (let p = 1; p < 11; p++) { const l = await gh('/gists?per_page=100&page=' + p); vu = vu.concat(l.filter(g => g.files?.[FICHIER])); if (l.length < 100) break; }
+  return vu.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))[0]?.id;
 }
 async function synchro() {
   if (!R.jeton) return; if (occupe) { encore = true; return; }
   occupe = true; sync = 'cours'; etat();
   try {
-    if (!R.gist) for (let p = 1; p < 11 && !R.gist; p++) { const l = await gh('/gists?per_page=100&page=' + p); R.gist = l.find(g => g.files?.[FICHIER])?.id; if (l.length < 100) break; }
+    if (!R.gist) R.gist = await chercherGist();
     let g = null; if (R.gist) try { g = await gh('/gists/' + encodeURIComponent(R.gist)); } catch (e) { if (e.code !== 'absent') throw e; R.gist = null; }
     const f = g?.files?.[FICHIER];
     if (f?.truncated) throw echec('format');
     if (f) { if (fusionner(JSON.parse(f.content))) await gh('/gists/' + encodeURIComponent(R.gist), {method: 'PATCH', body: JSON.stringify({files: {[FICHIER]: {content: paquet()}}})}); }
-    else R.gist = (await gh('/gists', {method: 'POST', body: JSON.stringify({description: 'Progression, capacité transport', public: false, files: {[FICHIER]: {content: paquet()}}})})).id;
+    else { R.gist = (await gh('/gists', {method: 'POST', body: JSON.stringify({description: 'Progression, capacité transport', public: false, files: {[FICHIER]: {content: paquet()}}})})).id; R.neuf = 1; R.cache = !(await chercherGist().catch(() => 1)); }
     sauveR(); sync = 'ok';
   } catch (e) { sync = e.code === 'jeton' ? 'jeton' : e.code === 'reseau' ? 'panne' : 'format'; }
-  occupe = false; etat(); if (encore) { encore = false; synchro(); }
+  occupe = false; etat(); if (sync === 'jeton' && !synchro.dit) { synchro.dit = 1; if (!$('#dsync')) demanderSync('GitHub refuse l’ancien code. Il a peut-être expiré : crées-en un nouveau.'); }
+  if (encore) { encore = false; synchro(); }
 }
 const MSG = {
   cle: 'Clé refusée. Copie-la de nouveau en entier depuis Google AI Studio, avec le bouton de copie.',
@@ -624,6 +631,34 @@ const MSG = {
 };
 const erreurIA = e => `<div class="rep mal"><p>${esc(MSG[e.code] || MSG.reseau)}</p>${e.tech ? `<p style="font-size:14px;overflow-wrap:anywhere;margin:0"><strong>Message exact :</strong> ${esc(e.tech)}</p>` : ''}</div>`;
 const nettoie = v => v.replace(/^\s*(export\s+)?\w*API_?KEY\s*[=:]/i, '').replace(/[\s"'`\u200b-\u200d\ufeff\u00a0]/g, '');
+// Active la sauvegarde automatique : un code GitHub à coller une fois par appareil.
+const JETON = 'https://github.com/settings/personal-access-tokens/new?name=Capacite%20transport&description=Sauvegarde%20de%20la%20progression&expires_in=330&gists=write';
+const lireSync = () => sync === 'ok' ? (R.neuf ? 'Sauvegarde automatique activée.' : 'Progression retrouvée. Tes appareils sont reliés.') : sync === 'jeton' ? 'Code refusé. Vérifie qu’il est copié en entier et qu’il a l’autorisation « Gists ».' : sync === 'format' ? 'La sauvegarde existe, mais son contenu est illisible. Rien n’a été écrasé.' : MSG.reseau;
+async function relier(jeton, gist) {
+  const av = {jeton: R.jeton, gist: R.gist};
+  R.jeton = jeton; if (gist) R.gist = gist; else delete R.gist; delete R.neuf; delete R.cache; synchro.dit = 1;
+  while (occupe) await new Promise(f => setTimeout(f, 100));
+  await synchro(); const ok = sync === 'ok';
+  if (!ok) { Object.assign(R, av); if (!av.jeton) { delete R.jeton; delete R.gist; } }
+  sauveR(); synchro.dit = 0; return ok;
+}
+function demanderSync(alerte) {
+  if ($('dialog')) return;
+  const d = document.createElement('dialog'); d.id = 'dsync'; d.setAttribute('aria-labelledby', 's-t');
+  d.innerHTML = `<h2 id="s-t">Sauvegarde ta progression automatiquement</h2>${alerte ? `<p class="rep mal">${esc(alerte)}</p>` : ''}<p>Tu la retrouveras sur ton téléphone et ton ordinateur. À faire une fois sur chaque appareil :</p>
+  <ol><li><a href="${JETON}" target="_blank" rel="noopener noreferrer">Ouvre GitHub</a>. Tout est déjà rempli : appuie sur « Generate token » en bas, puis confirme.</li><li>Copie le code affiché et colle-le ici.</li></ol>
+  <form class="form"><label for="s-j">Code GitHub<input id="s-j" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="github_pat_…"></label><div id="s-msg" role="status"></div><button class="btn">Activer</button><button class="b2" type="button" id="s-non">Plus tard</button></form>
+  <p class="muted">Ce code ne donne accès qu’à tes Gists, pas à tes dépôts. Il reste dans ce navigateur.</p>`;
+  document.body.append(d); d.showModal();
+  d.onclose = () => { d.remove(); R.vuSync = 1; sauveR(); if (location.hash === '#reglages') vueReglages(); };
+  d.querySelector('#s-non').onclick = () => d.close();
+  d.querySelector('form').onsubmit = async e => {
+    e.preventDefault(); const v = nettoie($('#s-j').value), b = d.querySelector('.btn'), m = $('#s-msg'); if (!v) return $('#s-j').focus();
+    b.disabled = true; m.innerHTML = '<p class="rep info">Activation…</p>';
+    const ok = await relier(v); m.innerHTML = `<p class="rep ${ok ? 'bon' : 'mal'}">${esc(lireSync())}</p>`; b.disabled = false;
+    if (ok) { d.querySelector('label').remove(); b.remove(); d.querySelector('ol').remove(); $('#s-non').textContent = 'Continuer'; }
+  };
+}
 // Boîte de dialogue de la clé : à la première visite, et dès qu’une demande a besoin de l’IA. Renvoie vrai si la clé est acceptée.
 function demanderCle() {
   return new Promise(fini => {
@@ -657,11 +692,11 @@ function vueReglages() {
   <label for="r-cle">Clé API<input id="r-cle" type="password" autocomplete="off" spellcheck="false" placeholder="${R.cle ? 'Clé enregistrée. Colle une autre clé pour la remplacer' : 'Colle ta clé ici'}"></label><button class="btn">Vérifier et enregistrer</button></form>
   <p style="margin-top:14px">${oa ? '<a href="https://platform.openai.com/api-keys">Créer une clé OpenAI</a>. Un abonnement ChatGPT ne comprend pas l’API : il faut acheter un crédit, 5 $ au minimum.' : '<a href="https://aistudio.google.com/apikey">Créer une clé Gemini gratuite</a>. Laisse la facturation désactivée dans ton projet Google pour rester au niveau gratuit.'}</p>
   <div id="r-mod">${R.cle && R.liste ? `<label for="r-m"><strong>Modèle</strong></label><br><select id="r-m">${R.liste.map(m => `<option ${m === R.modele ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><div class="row"><button class="b2" id="r-oub">Effacer ma clé</button></div>` : ''}</div><div id="r-msg" role="status"></div>
-  <p class="muted">La clé reste dans ce navigateur. Tes demandes partent directement vers le service choisi. N’y mets pas d’informations personnelles, et n’utilise pas cette page avec ta clé sur un appareil partagé.</p><p class="muted">Version 2 de la page.</p></div>
+  <p class="muted">La clé reste dans ce navigateur. Tes demandes partent directement vers le service choisi. N’y mets pas d’informations personnelles, et n’utilise pas cette page avec ta clé sur un appareil partagé.</p><p class="muted">Version 3 de la page.</p></div>
   <div><h2>Ta progression</h2><p>Elle est enregistrée dans ce navigateur. Effacer les données du navigateur la supprime.</p><h3>Avec un fichier, par exemple dans ton Drive</h3><p>Exporte le fichier, range-le dans Google Drive, puis importe-le depuis l’autre appareil. L’import fusionne les deux progressions et garde la réponse la plus récente.</p><div class="row"><button class="b2" id="r-exp">Exporter ma progression</button><label class="b2 btn" style="background:none;color:var(--link)" for="r-imp">Importer un fichier</label><input id="r-imp" type="file" accept=".json,application/json" style="position:absolute;opacity:0;width:1px;height:1px;min-height:0;padding:0"></div><div id="r-imsg" role="status"></div>
   <h3 style="margin-top:30px">Automatiquement, avec GitHub</h3>
-  <p>L’application peut la garder dans un Gist secret de ton compte GitHub. Il n’est pas listé publiquement, mais toute personne qui a son lien peut le lire. Il contient tes scores et tes notes, jamais ta clé.</p>
-  ${R.jeton ? `<p><strong>Synchronisation activée.</strong></p><div class="row"><button class="btn" id="r-syn">Synchroniser maintenant</button><button class="b2" id="r-stop">Arrêter sur cet appareil</button></div>` : `<ol><li><a href="https://github.com/settings/tokens/new?scopes=gist&description=Capacite-transport">Crée un jeton GitHub</a> avec la seule case « gist » cochée.</li><li>Colle le même jeton ici sur chaque appareil.</li></ol><form class="form" id="fgh"><label for="r-jeton">Jeton GitHub<input id="r-jeton" type="password" autocomplete="off" spellcheck="false" placeholder="ghp_…"></label><button class="btn">Activer</button></form>`}<div id="r-smsg" role="status"></div>
+  <p>La progression est gardée dans un Gist secret de ton compte GitHub. Il n’est pas listé publiquement, mais toute personne qui a son lien peut le lire. Il contient tes scores et tes notes, jamais ta clé.</p>
+  ${R.jeton ? `<p><strong>Sauvegarde automatique activée.</strong></p><div class="row"><button class="btn" id="r-syn">Synchroniser maintenant</button><button class="b2" id="r-stop">Arrêter sur cet appareil</button></div>${R.gist ? `<details ${R.cache ? 'open' : ''}><summary>Un autre appareil ne retrouve pas la progression ?</summary><p>Recopie ce numéro de sauvegarde sur l’autre appareil, dans Réglages :</p><p style="overflow-wrap:anywhere"><strong>${esc(R.gist)}</strong></p><form class="form" id="fnum"><label for="r-num">Numéro venant de l’autre appareil<input id="r-num" autocomplete="off" autocapitalize="off" spellcheck="false"></label><button class="b2">Utiliser ce numéro</button></form></details>` : ''}` : '<div class="row"><button class="btn" id="r-act">Activer</button></div>'}<div id="r-smsg" role="status"></div>
   </div></div>`);
   const dis = (z, t, ok) => { $(z).innerHTML = `<p class="rep ${ok ? 'bon' : 'mal'}">${esc(t)}</p>`; };
   $('#r-ia').onchange = e => { R.ia = e.target.value; delete R.cle; delete R.modele; delete R.liste; sauveR(); activer(); vueReglages(); };
@@ -670,9 +705,10 @@ function vueReglages() {
     catch (x) { $('#r-msg').innerHTML = erreurIA(x); } };
   if ($('#r-m')) $('#r-m').onchange = e => { R.modele = e.target.value; sauveR(); };
   if ($('#r-oub')) $('#r-oub').onclick = () => { delete R.cle; delete R.modele; delete R.liste; sauveR(); activer(); vueReglages(); };
-  const lance = async () => { $('#r-smsg').innerHTML = '<p class="rep info">Synchronisation…</p>'; await synchro(); const ok = sync === 'ok', m = sync === 'jeton' ? 'Jeton refusé. Vérifie qu’il est actif et que la case « gist » est cochée.' : sync === 'format' ? 'Le Gist existe, mais son contenu est illisible. Rien n’a été écrasé.' : MSG.reseau; if (sync === 'jeton') { delete R.jeton; delete R.gist; } sauveR(); vueReglages(); dis('#r-smsg', ok ? 'Progression synchronisée.' : m, ok); };
-  if ($('#fgh')) $('#fgh').onsubmit = e => { e.preventDefault(); const v = $('#r-jeton').value.trim(); if (!v) return; R.jeton = v; delete R.gist; lance(); };
-  if ($('#r-syn')) $('#r-syn').onclick = lance;
+  const lance = async (num) => { $('#r-smsg').innerHTML = '<p class="rep info">Synchronisation…</p>'; if (num) await relier(R.jeton, num); else await synchro(); const ok = sync === 'ok', m = ok ? 'Progression synchronisée.' : lireSync(); vueReglages(); dis('#r-smsg', m, ok); };
+  if ($('#r-act')) $('#r-act').onclick = () => demanderSync();
+  if ($('#fnum')) $('#fnum').onsubmit = e => { e.preventDefault(); const v = $('#r-num').value.trim(); if (/^[0-9a-f]{20,40}$/.test(v)) lance(v); else dis('#r-smsg', 'Ce numéro n’est pas complet.'); };
+  if ($('#r-syn')) $('#r-syn').onclick = () => lance();
   if ($('#r-stop')) $('#r-stop').onclick = () => { delete R.jeton; delete R.gist; sauveR(); sync = ''; etat(); vueReglages(); };
   $('#r-exp').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([paquet()], {type: 'application/json'})); a.download = `progression-capacite-${jour()}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); };
   $('#r-imp').onchange = async e => { const f = e.target.files[0]; if (!f) return; try { fusionner(JSON.parse(await f.text())); dis('#r-imsg', 'Progression importée et fusionnée.', 1); if (R.jeton) synchro(); } catch { dis('#r-imsg', MSG.format); } e.target.value = ''; };
@@ -680,12 +716,12 @@ function vueReglages() {
 function connecter() {
   mode = 'local'; Object.assign(S, ls.get('capa-local') || {}); activer();
   if (!ls.set('capa-essai', 1)) mode = 'bloque';
-  etat(); rafraichir(); synchro(); if (!R.cle && !R.vu) demanderCle();
+  etat(); rafraichir(); synchro(); (async () => { if (!R.cle && !R.vu) await demanderCle(); if (!R.jeton && !R.vuSync) demanderSync(); })();
   document.addEventListener('visibilitychange', () => { if (R.jeton) synchro(); }); addEventListener('online', synchro);
 }
 function etat() {
   $('#etat').innerHTML = `<a href="#reglages" style="color:inherit;display:inline-block;line-height:44px">Réglages</a>`;
-  $('#etat').append(' · ' + (mode === 'bloque' ? 'Enregistrement bloqué par le navigateur' : !R.jeton ? 'Enregistré ici' : ({cours: 'Synchronisation…', ok: 'Synchronisé', jeton: 'Jeton refusé', format: 'Erreur de synchronisation', panne: 'Hors ligne, enregistré ici'}[sync] || 'Enregistré ici')));
+  $('#etat').append(' · ' + (mode === 'bloque' ? 'Enregistrement bloqué par le navigateur' : !R.jeton ? 'Enregistré ici' : ({cours: 'Synchronisation…', ok: 'Synchronisé', jeton: 'Sauvegarde à réactiver', format: 'Erreur de synchronisation', panne: 'Hors ligne, enregistré ici'}[sync] || 'Enregistré ici')));
 }
 
 // ---------- Navigation ----------
