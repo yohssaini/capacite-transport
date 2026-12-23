@@ -262,7 +262,6 @@ function noter(q, ok) { // répétition espacée
 
 // ---------- IA ----------
 let sample = null;
-const ERR = {cle: 'Ta clé est refusée. Vérifie-la dans Réglages.', rate_limited: 'Le quota gratuit est atteint, ou ton crédit est épuisé. Réessaie plus tard ou choisis un autre modèle dans Réglages.', modele: 'Ce modèle n’est plus disponible. Choisis-en un autre dans Réglages.', refused: 'L’IA ne peut pas répondre à cette demande. Reformule-la.', invalid_json: 'La réponse est arrivée dans un format inutilisable. Réessaie.'};
 const base = (c, s) => `Tu aides une personne francophone adulte à préparer l'examen français d'attestation de capacité professionnelle en transport routier lourd de marchandises (plus de 3,5 t). Elle a des bases en gestion mais préfère repartir de zéro. Tutoie-la, sans supposer son genre. Phrases courtes, français simple, sans emoji. Appuie-toi d'abord sur le cours fourni. Si une règle n'y figure pas ou a pu changer, dis-le clairement au lieu de l'inventer. Vérifie chaque calcul. Format : texte court, listes avec "- ", gras avec **, pas de LaTeX.\n\nCHAPITRE : ${c.titre}\n\nCOURS :\n${(s == null ? c.cours : [c.cours[s]]).map(x => x.t + '\n' + x.x).join('\n')}\n`;
 async function demander(el, prompt, titre, cid) {
   if (!sample && !await demanderCle()) { el.innerHTML = '<p class="rep info">Pour utiliser l’IA, ajoute ta clé API dans <a href="#reglages">Réglages</a>. Le reste fonctionne sans clé.</p>'; return; }
@@ -272,7 +271,7 @@ async function demander(el, prompt, titre, cid) {
   r.firstChild.onclick = () => ctl.abort();
   let t = '';
   try { const x = await sample(prompt, {signal: ctl.signal, cache: false, onText: u => { t = u.text; z.innerHTML = md(t); }}); t = x.text; z.innerHTML = md(t) + (x.truncated ? '<p class="muted">Réponse coupée. Demande une partie plus courte.</p>' : ''); }
-  catch (e) { t = e.text || ''; z.innerHTML = md(t) + (e.code === 'cancelled' ? '<p class="muted">Arrêté.</p>' : `<p>${esc(ERR[e.code] || 'La connexion à l’IA a échoué. Réessaie dans un moment.')}</p>`); }
+  catch (e) { t = e.text || ''; z.innerHTML = md(t) + (e.code === 'cancelled' ? '<p class="muted">Arrêté.</p>' : erreurIA(e)); }
   r.innerHTML = t ? '<button class="b2">Garder dans mes notes</button>' : '';
   if (t) r.firstChild.onclick = ev => { patch('notes', {l: {['n' + Date.now()]: {c: cid, t: titre, x: t.slice(0, 6000), d: jour()}}}); ev.target.textContent = 'Gardé dans tes notes'; ev.target.disabled = true; };
   if (t) z.insertAdjacentHTML('beforeend', '<p class="muted">Réponse générée par une IA : vérifie les règles importantes à la source.</p>');
@@ -285,7 +284,7 @@ async function qcmIA(el, c) {
     const l = (Array.isArray(a) ? a : []).filter(q => q && q.q && q.bonne && Array.isArray(q.fausses) && q.fausses.length === 3 && new Set([q.bonne, ...q.fausses]).size === 4).map((q, i) => ({id: 'ia-' + i, s: 0, q: String(q.q), o: [q.bonne, ...q.fausses].map(String), x: String(q.x || '')}));
     if (!l.length) throw {code: 'invalid_json'};
     lancer({mode: 'ia', c: c.id, t: 'Questions de l’IA : ' + c.court, gen: l, ids: l.map(q => q.id)});
-  } catch (e) { el.innerHTML = `<p class="rep mal">${esc(ERR[e.code] || 'La connexion à l’IA a échoué. Réessaie dans un moment.')}</p>`; }
+  } catch (e) { el.innerHTML = erreurIA(e); }
 }
 
 // ---------- Séries de questions ----------
@@ -498,24 +497,41 @@ function vueProgres() {
 // La clé d'IA et le jeton GitHub restent dans ce navigateur. Ils ne vont jamais dans une sauvegarde.
 const R = ls.get('capa-reglages') || {ia: 'gemini'};
 const sauveR = () => ls.set('capa-reglages', R);
-const PREF = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+const PREF = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
 const echec = (code, text) => ({code, text});
-const statut = s => s === 429 ? 'rate_limited' : s === 401 || s === 403 ? 'cle' : s === 404 ? 'modele' : 'reseau';
-async function appel(url, o) { try { return await fetch(url, {cache: 'no-store', referrerPolicy: 'no-referrer', ...o}); } catch (e) { throw echec(e.name === 'AbortError' ? 'cancelled' : 'reseau'); } }
+const statut = s => s === 429 ? 'rate_limited' : s === 401 || s === 403 ? 'cle' : s === 404 ? 'modele' : s >= 500 ? 'surcharge' : 'demande';
+// Lit l'erreur renvoyée par le service et en tire une cause claire, plus le détail technique sans la clé.
+function lireErreur(status, corps, modele) {
+  let j = {}; try { j = JSON.parse(corps); if (Array.isArray(j)) j = j[0]; } catch {}
+  const e = j.error || {}, raison = (e.details || []).map(d => d.reason).find(Boolean) || e.status || e.code || '', tout = raison + ' ' + (e.message || '');
+  let code = statut(status);
+  if (/FREE_TIER_VERIFICATION|free tier/i.test(tout) && status === 403) code = 'verif';
+  else if (/leaked/i.test(tout)) code = 'fuite';
+  else if (/REFERRER|referer/i.test(tout)) code = 'site';
+  else if (/SERVICE_BLOCKED|SERVICE_DISABLED|has not been used/i.test(tout)) code = 'bloque';
+  else if (/ACCESS_TOKEN_TYPE_UNSUPPORTED/.test(tout)) code = 'jetonaq';
+  else if (/API.?key/i.test(tout) && status === 400) code = 'cle';
+  else if (/location is not supported/i.test(tout)) code = 'pays';
+  else if (status === 400 && /FAILED_PRECONDITION/.test(tout) || status === 402) code = 'paiement';
+  let tech = [status, raison, modele, (e.message || '').slice(0, 300)].filter(Boolean).join(' · ');
+  if (R.cle) tech = tech.split(R.cle).join('[clé]');
+  return Object.assign(echec(code), {tech: tech.replace(/A(Iza|Q\.)[\w.-]{8,}/g, '[clé]')});
+}
+async function appel(url, o) { try { return await fetch(url, {cache: 'no-store', referrerPolicy: 'strict-origin', ...o}); } catch (e) { throw Object.assign(echec(e.name === 'AbortError' ? 'cancelled' : 'reseau'), {tech: e.name + ' · ' + e.message}); } }
 const entete = () => R.ia === 'openai' ? {'content-type': 'application/json', authorization: 'Bearer ' + R.cle} : {'content-type': 'application/json', 'x-goog-api-key': R.cle};
 async function modeles() {
   const r = await appel(R.ia === 'openai' ? 'https://api.openai.com/v1/models' : 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', {headers: entete()});
-  if (!r.ok) throw echec(r.status === 400 ? 'cle' : statut(r.status));
+  if (!r.ok) throw lireErreur(r.status, await r.text().catch(() => ''));
   const j = await r.json();
   if (R.ia === 'openai') return j.data.filter(m => /^gpt-/.test(m.id) && !/audio|image|realtime|transcribe|tts|search|instruct|codex/.test(m.id)).sort((a, b) => b.created - a.created).map(m => m.id);
   return j.models.filter(m => m.supportedGenerationMethods?.includes('generateContent')).map(m => m.name.replace('models/', '')).filter(m => /^gemini-/.test(m) && !/image|tts|audio|live|embedding|robotics|computer|transcribe/.test(m));
 }
 const parDefaut = l => R.ia === 'openai' ? l.find(m => /mini$/.test(m)) || l[0] : PREF.find(m => l.includes(m)) || l.find(m => /flash/.test(m)) || l[0];
-async function generer(prompt, o = {}, json) {
-  const oa = R.ia === 'openai', url = oa ? 'https://api.openai.com/v1/chat/completions' : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(R.modele)}:streamGenerateContent?alt=sse`;
-  const corps = oa ? {model: R.modele, stream: true, messages: [{role: 'user', content: prompt}]} : {contents: [{role: 'user', parts: [{text: prompt}]}], ...(json ? {generationConfig: {responseMimeType: 'application/json'}} : {})};
+async function essayer(modele, prompt, o, json) {
+  const oa = R.ia === 'openai', url = oa ? 'https://api.openai.com/v1/chat/completions' : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modele)}:streamGenerateContent?alt=sse`;
+  const corps = oa ? {model: modele, stream: true, messages: [{role: 'user', content: prompt}]} : {contents: [{role: 'user', parts: [{text: prompt}]}], ...(json ? {generationConfig: {responseMimeType: 'application/json'}} : {})};
   const r = await appel(url, {method: 'POST', headers: entete(), body: JSON.stringify(corps), signal: o.signal});
-  if (!r.ok) { const d = await r.text().catch(() => ''); throw echec(r.status === 400 && /API.?key/i.test(d) ? 'cle' : statut(r.status)); }
+  if (!r.ok) throw lireErreur(r.status, await r.text().catch(() => ''), modele);
   let t = '', reste = '', coupe = false, refus = false;
   const lit = r.body.getReader(), dec = new TextDecoder();
   try {
@@ -525,7 +541,7 @@ async function generer(prompt, o = {}, json) {
       for (const l of L) {
         const d = l.trim(); if (!d.startsWith('data:') || d.endsWith('[DONE]')) continue;
         let j; try { j = JSON.parse(d.slice(5)); } catch { continue; }
-        if (j.error) throw echec(statut(j.error.code), t);
+        if (j.error) throw Object.assign(lireErreur(Number(j.error.code) || 500, JSON.stringify(j), modele), {text: t});
         const c = oa ? j.choices?.[0] : j.candidates?.[0], p = oa ? c?.delta?.content || '' : (c?.content?.parts || []).filter(x => !x.thought).map(x => x.text || '').join('');
         const fin = c?.finish_reason || c?.finishReason;
         if (/length|MAX_TOKENS/.test(fin || '')) coupe = true; if (/content_filter|SAFETY|PROHIBITED|BLOCKLIST/.test(fin || '') || j.promptFeedback?.blockReason) refus = true;
@@ -534,8 +550,18 @@ async function generer(prompt, o = {}, json) {
       if (done) break;
     }
   } catch (e) { throw e.code && typeof e.code === 'string' ? e : echec(e.name === 'AbortError' ? 'cancelled' : 'reseau', t); }
-  if (refus && !t) throw echec('refused'); if (!t) throw echec('reseau');
+  if (refus && !t) throw echec('refused'); if (!t) throw Object.assign(echec('surcharge'), {tech: modele + ' · réponse vide'});
   return {text: t, truncated: coupe};
+}
+// Modèle saturé, retiré ou sans quota gratuit : on passe au suivant, sauf si une réponse a déjà commencé.
+async function generer(prompt, o = {}, json) {
+  const l = R.ia === 'openai' ? [R.modele] : [R.modele, ...PREF.filter(m => m !== R.modele && (R.liste || []).includes(m))];
+  let premiere;
+  for (const m of l) {
+    try { const x = await essayer(m, prompt, o, json); if (m !== R.modele) { R.modele = m; sauveR(); } return x; }
+    catch (e) { premiere ??= e; if (e.text || !['rate_limited', 'surcharge', 'modele'].includes(e.code)) throw e; }
+  }
+  throw premiere;
 }
 generer.json = async (p, o) => { const {text} = await generer(p, o, true); try { return JSON.parse(text.slice(text.indexOf('['), text.lastIndexOf(']') + 1)); } catch { throw echec('invalid_json', text); } };
 const activer = () => { sample = R.cle && R.modele ? generer : null; };
@@ -579,7 +605,25 @@ async function synchro() {
   } catch (e) { sync = e.code === 'jeton' ? 'jeton' : e.code === 'reseau' ? 'panne' : 'format'; }
   occupe = false; etat(); if (encore) { encore = false; synchro(); }
 }
-const MSG = {cle: 'Clé refusée. Vérifie que tu l’as copiée en entier et qu’elle est active.', rate_limited: 'Quota atteint, ou crédit épuisé. Réessaie plus tard ou choisis un autre modèle.', reseau: 'Connexion impossible. Vérifie ton réseau.', format: 'Ce fichier n’est pas une sauvegarde de cette application.'};
+const MSG = {
+  cle: 'Clé refusée. Copie-la de nouveau en entier depuis Google AI Studio, avec le bouton de copie.',
+  jetonaq: 'Google refuse cette clé. Vérifie qu’elle est copiée en entier. Si c’est le cas, crée une nouvelle clé dans un nouveau projet de Google AI Studio.',
+  verif: 'Google n’ouvre pas le niveau gratuit à ce projet. Une nouvelle clé dans le même projet n’y changera rien : regarde l’état du projet dans Google AI Studio.',
+  fuite: 'Google a bloqué cette clé, car elle a été vue en public. Crée-en une nouvelle.',
+  site: 'Ta clé est limitée à d’autres sites. Autorise l’adresse de cette page dans les restrictions de la clé.',
+  bloque: 'Ta clé n’a pas accès à l’API Gemini. Dans ses restrictions, choisis l’API Gemini, ou crée la clé directement dans Google AI Studio.',
+  pays: 'Google n’accepte pas les demandes depuis ta connexion actuelle. Si tu utilises un VPN, coupe-le.',
+  paiement: 'Google demande de régler la facturation de ce projet. Crée une clé dans un projet sans facturation.',
+  rate_limited: 'Quota atteint sur tous les modèles essayés. Réessaie plus tard : le quota du jour se renouvelle vers 9 h.',
+  surcharge: 'Le service est saturé en ce moment. Réessaie dans quelques minutes.',
+  modele: 'Ce modèle n’est pas disponible pour ta clé. Choisis-en un autre dans Réglages.',
+  demande: 'Le service a refusé la demande.', refused: 'L’IA ne peut pas répondre à cette demande. Reformule-la.',
+  invalid_json: 'La réponse est arrivée dans un format inutilisable. Réessaie.',
+  reseau: 'La page n’a pas pu joindre le service. Vérifie ton réseau, et désactive un éventuel bloqueur de publicité ou VPN.',
+  format: 'Ce fichier n’est pas une sauvegarde de cette application.'
+};
+const erreurIA = e => `<div class="rep mal"><p>${esc(MSG[e.code] || MSG.reseau)}</p>${e.tech ? `<p style="font-size:14px;overflow-wrap:anywhere;margin:0"><strong>Message exact :</strong> ${esc(e.tech)}</p>` : ''}</div>`;
+const nettoie = v => v.replace(/^\s*(export\s+)?\w*API_?KEY\s*[=:]/i, '').replace(/[\s"'`\u200b-\u200d\ufeff\u00a0]/g, '');
 // Boîte de dialogue de la clé : à la première visite, et dès qu’une demande a besoin de l’IA. Renvoie vrai si la clé est acceptée.
 function demanderCle() {
   return new Promise(fini => {
@@ -597,13 +641,14 @@ function demanderCle() {
       e.preventDefault(); const v = $('#d-cle').value.trim(), b = d.querySelector('.btn'); if (!v) return $('#d-cle').focus();
       const m = $('#d-msg'); b.disabled = true; m.innerHTML = '<p class="rep info">Vérification…</p>';
       try { await enregistrerCle(v); ok = true; d.close(); if (location.hash === '#reglages') vueReglages(); }
-      catch (x) { if (d.open) { m.innerHTML = `<p class="rep mal">${esc(MSG[x.code] || MSG.reseau)}</p>`; b.disabled = false; } }
+      catch (x) { if (d.open) { m.innerHTML = erreurIA(x); b.disabled = false; } }
     };
   });
 }
 async function enregistrerCle(v) {
-  const av = R.cle; R.cle = v;
-  try { const l = await modeles(); if (!l.length) throw echec('cle'); R.liste = l; if (!l.includes(R.modele)) R.modele = parDefaut(l); sauveR(); activer(); }
+  const av = R.cle; R.cle = nettoie(v);
+  try { const l = await modeles(); if (!l.length) throw echec('modele'); R.liste = l; if (!l.includes(R.modele)) R.modele = parDefaut(l);
+    await generer('Réponds seulement : OK'); sauveR(); activer(); }
   catch (e) { R.cle = av; if (!av) delete R.cle; throw e; }
 }
 function vueReglages() {
@@ -612,7 +657,7 @@ function vueReglages() {
   <label for="r-cle">Clé API<input id="r-cle" type="password" autocomplete="off" spellcheck="false" placeholder="${R.cle ? 'Clé enregistrée. Colle une autre clé pour la remplacer' : 'Colle ta clé ici'}"></label><button class="btn">Vérifier et enregistrer</button></form>
   <p style="margin-top:14px">${oa ? '<a href="https://platform.openai.com/api-keys">Créer une clé OpenAI</a>. Un abonnement ChatGPT ne comprend pas l’API : il faut acheter un crédit, 5 $ au minimum.' : '<a href="https://aistudio.google.com/apikey">Créer une clé Gemini gratuite</a>. Laisse la facturation désactivée dans ton projet Google pour rester au niveau gratuit.'}</p>
   <div id="r-mod">${R.cle && R.liste ? `<label for="r-m"><strong>Modèle</strong></label><br><select id="r-m">${R.liste.map(m => `<option ${m === R.modele ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><div class="row"><button class="b2" id="r-oub">Effacer ma clé</button></div>` : ''}</div><div id="r-msg" role="status"></div>
-  <p class="muted">La clé reste dans ce navigateur. Tes demandes partent directement vers le service choisi. N’y mets pas d’informations personnelles, et n’utilise pas cette page avec ta clé sur un appareil partagé.</p></div>
+  <p class="muted">La clé reste dans ce navigateur. Tes demandes partent directement vers le service choisi. N’y mets pas d’informations personnelles, et n’utilise pas cette page avec ta clé sur un appareil partagé.</p><p class="muted">Version 2 de la page.</p></div>
   <div><h2>Ta progression</h2><p>Elle est enregistrée dans ce navigateur. Effacer les données du navigateur la supprime.</p><h3>Avec un fichier, par exemple dans ton Drive</h3><p>Exporte le fichier, range-le dans Google Drive, puis importe-le depuis l’autre appareil. L’import fusionne les deux progressions et garde la réponse la plus récente.</p><div class="row"><button class="b2" id="r-exp">Exporter ma progression</button><label class="b2 btn" style="background:none;color:var(--link)" for="r-imp">Importer un fichier</label><input id="r-imp" type="file" accept=".json,application/json" style="position:absolute;opacity:0;width:1px;height:1px;min-height:0;padding:0"></div><div id="r-imsg" role="status"></div>
   <h3 style="margin-top:30px">Automatiquement, avec GitHub</h3>
   <p>L’application peut la garder dans un Gist secret de ton compte GitHub. Il n’est pas listé publiquement, mais toute personne qui a son lien peut le lire. Il contient tes scores et tes notes, jamais ta clé.</p>
@@ -622,7 +667,7 @@ function vueReglages() {
   $('#r-ia').onchange = e => { R.ia = e.target.value; delete R.cle; delete R.modele; delete R.liste; sauveR(); activer(); vueReglages(); };
   $('#fia').onsubmit = async e => { e.preventDefault(); const v = $('#r-cle').value.trim(), av = R.cle; if (!v && !av) return $('#r-cle').focus(); $('#r-msg').innerHTML = '<p class="rep info">Vérification…</p>';
     try { await enregistrerCle(v || av); vueReglages(); dis('#r-msg', 'Clé acceptée. Modèle choisi : ' + R.modele + '.', 1); }
-    catch (x) { dis('#r-msg', MSG[x.code] || MSG.reseau); } };
+    catch (x) { $('#r-msg').innerHTML = erreurIA(x); } };
   if ($('#r-m')) $('#r-m').onchange = e => { R.modele = e.target.value; sauveR(); };
   if ($('#r-oub')) $('#r-oub').onclick = () => { delete R.cle; delete R.modele; delete R.liste; sauveR(); activer(); vueReglages(); };
   const lance = async () => { $('#r-smsg').innerHTML = '<p class="rep info">Synchronisation…</p>'; await synchro(); const ok = sync === 'ok', m = sync === 'jeton' ? 'Jeton refusé. Vérifie qu’il est actif et que la case « gist » est cochée.' : sync === 'format' ? 'Le Gist existe, mais son contenu est illisible. Rien n’a été écrasé.' : MSG.reseau; if (sync === 'jeton') { delete R.jeton; delete R.gist; } sauveR(); vueReglages(); dis('#r-smsg', ok ? 'Progression synchronisée.' : m, ok); };
